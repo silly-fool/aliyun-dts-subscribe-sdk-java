@@ -54,6 +54,7 @@ public class DTSConsumerSubscribeDemo {
 
                     recordPrintListener.consume(record);
 
+                    // Commit only after the business logic confirms this record has been consumed successfully.
                     record.commit("");
                 }
             }

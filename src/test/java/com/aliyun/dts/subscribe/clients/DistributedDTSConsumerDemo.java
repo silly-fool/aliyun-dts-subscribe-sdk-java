@@ -84,7 +84,7 @@ public class DistributedDTSConsumerDemo {
 
                     recordPrintListener.consume(record);
 
-                    //commit method push the checkpoint update
+                    // Commit only after the business logic confirms this record has been consumed successfully.
                     record.commit("");
                 }
             }

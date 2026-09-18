@@ -38,5 +38,8 @@ public interface UserRecord {
      */
     Map<String, String> getExtendedProperty();
 
+    /**
+     * Commit this record's checkpoint after the business logic confirms the record has been consumed successfully.
+     */
     void commit(String metadata);
 }

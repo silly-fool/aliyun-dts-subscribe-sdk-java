@@ -45,35 +45,57 @@
             对应Kafka client的subscribe模式，因为DTS为了保证消息的全局有序，每个topic只有一个partition，所以对于配置了同一个sid的不同SDK客户端只会有一个客户端能够分配到partition 0并         接收到消息。启动多个SDK client可以起到容灾的效果，也就是一个SDK client失败了，另外一个SDK client可以自动的分配到partition 0并继续消费。
 
 消息位点的管理：
-    
+
     SDK的client需要知道在第一次启动、内部重试、重启SDK client等不同的场景下如何管理消费位点来确保数据不丢失，并且尽量的不重复。
-    
-    a.位点的保存： 订阅SDK默认5s会保存一次位点到本地本地localCheckpointStore文件，并提交一次位点到DTS server端，如果用户在模式配置了 
-    consumerContext.setUserRegisteredStore(new UserMetaStore())使用自己外部的持久化共享存储介质（比如数据库）来保存位点的话，也会5s保存一次该位点到用户配置的存储方式。
-    
-    b.位点的使用,找到即返回，具体分为如下场景讨论：
-    
+
+    a.位点的保存：
+        SDK默认关闭Kafka自动提交。业务必须确认当前record已经消费完成，例如下游写入成功后，才能调用：
+
+        record.commit("");
+
+        调用record.commit("")后，SDK会生成包含timestamp和offset的Checkpoint，并默认每5s把最近一次Checkpoint写入已注册的位点存储。
+        默认写入目标包括本地localCheckpointStore文件和DTS server端；如果配置了：
+
+        consumerContext.setUserRegisteredStore(new UserMetaStore());
+
+        也会写入用户自定义的外部持久化共享存储，例如数据库或共享文件存储。
+
+        注意：consume()被调用不代表业务已经消费完成，也不代表位点已经提交。不要在业务处理完成前提前调用record.commit("")，否则故障恢复时可能跳过未真正处理成功的数据。
+
+    b.位点的定位：
+        SDK恢复消费时优先选出一个Checkpoint，然后使用Checkpoint中的timestamp通过DTS/Kafka查找实际offset并seek后继续消费。这样可以适配DTS/DStore容灾切换后offset变化的场景。
+
+        initCheckpoint建议传秒级Unix时间戳，例如1566180200。不要传毫秒级时间戳。
+
+    c.位点的使用，找到即返回，具体分为如下场景讨论：
+
     1、第一次启动SDK client：
-        这种场景无论ASSIGN还是SUBSCRIBE模式都会使用传入的checkpoint去DTS server端查找对应的位点，并开始消费
-   
+        ASSIGN和SUBSCRIBE模式都会在没有历史Checkpoint时使用传入的initCheckpoint去DTS server端查找对应位点，并开始消费。
+
     2、SDK内部对于比如DTS server端的DStore发生容灾切换或者其他可重试的一些错误去重新连接DTS server端：
         1）ASSIGN：
-            对于该模式，不管有没有配置consumerContext.setForceUseCheckpoint(true | false)
-            client使用的位点查找顺序如下：用户配置的外部存储的位点--->本地localCheckpointStore文件--->使用传入的intinal timestamp
-            
+            setForceUseCheckpoint(true)只影响当前KafkaRecordFetcher第一次创建consumer。进程内重试时不会反复强制使用initCheckpoint，查找顺序如下：
+            用户配置的外部存储的位点--->本地localCheckpointStore文件--->DTS server(DStore)保存的位点--->使用传入的initCheckpoint
+
         2）SUBSCRIBE：
-            对于该模式，client使用的位点查找顺序如下：
-            用户配置的外部存储的位点--->DTS server(DStore)保存的位点--->使用传入的intinal timestamp--->使用DTS server(新建DStore)的起始位点
-    
+            查找顺序如下：
+            用户配置的外部存储的位点--->DTS server(DStore)保存的位点--->使用传入的initCheckpoint
+
     3、SDK client进程重启：
         1）ASSIGN：
-           如果配置了consumerContext.setForceUseCheckpoint(true)的话，每次重启都会强制使用传入的initCheckpoint作为位点
-           
-           如果consumerContext.setForceUseCheckpoint(false)或者没设置的话使用的位点查找顺序如下：
-           本地localCheckpointStore文件--->DTS server(DStore)保存的位点--->用户配置的外部存储的位点
+           如果配置了consumerContext.setForceUseCheckpoint(true)，新进程启动后会再次强制使用传入的initCheckpoint作为位点。
+           该配置适合主动重置位点或回放历史数据，不建议作为生产常规启动配置长期打开。
+
+           如果consumerContext.setForceUseCheckpoint(false)或者没设置，查找顺序如下：
+           用户配置的外部存储的位点--->本地localCheckpointStore文件--->DTS server(DStore)保存的位点--->使用传入的initCheckpoint
+
         2）SUBSCRIBE：
-           该模式consumerContext.setForceUseCheckpoint无效，位点的查找顺序为：
-           用户配置的外部存储的位点--->DTS server(DStore)保存的位点--->使用传入的intinal timestamp--->使用DTS server(新建DStore)的起始位点
+           该模式不建议依赖setForceUseCheckpoint(true)做位点重置，位点查找顺序为：
+           用户配置的外部存储的位点--->DTS server(DStore)保存的位点--->使用传入的initCheckpoint
+
+    d.位点不在范围：
+        如果timestamp已经不在DTS数据保留范围内，SDK默认不会直接让程序启动失败，而是回退到DTS/Kafka可消费的起始位置。
+        如果业务希望位点不存在时直接失败并人工介入，可以通过ConsumerContext构造参数打开isCheckpointNotExistThrowException。
         
 统计信息：
      
@@ -108,15 +130,12 @@
         client报错信息如下:
         ERROR CheckResult{isOk=false, errMsg='build kafka consumer failed, error: org.apache.kafka.common.errors.TimeoutException: Timeout expired while fetching topic metadata, probably the user name or password is wrong'} (com.aliyun.dts.subscribe.clients.DefaultDTSConsumer)
         
-      4、连接不上---用户的位点不在范围
-        比如配置了强制使用传入的位点：
-        consumerContext.setUseCheckpoint(true);
-        并且：
-        把checkpoint = "1609725891"(2020-12-01 10:04:51，比dstore范围早)
-        或者比如把checkpoint = "1610249501"2021-01-10 11:31:41，比dstore范围晚)
-        
-        client报错信息如下:
-        com.aliyun.dts.subscribe.clients.exception.TimestampSeekException: RecordGenerator:seek timestamp for topic [cn_hangzhou_rm_bp11tv2923n87081s_rdsdt_dtsacct-0] with timestamp [1610249501] failed
+      4、位点不在范围
+        比如checkpoint = "1609725891"(2021-01-04 10:04:51，比DStore保留范围早)
+        或者checkpoint = "1610249501"(2021-01-10 11:31:41，比DStore保留范围晚)。
+
+        默认情况下，SDK会回退到DTS/Kafka可消费的起始位置，避免进程自动重启时因为历史initCheckpoint过旧而反复失败。
+        如果业务希望位点不存在时直接失败并人工介入，可以通过ConsumerContext构造参数打开isCheckpointNotExistThrowException。
         
         
         5、判断是从DTS server(DStore)拉取数据慢了，还是client消费数据慢了：

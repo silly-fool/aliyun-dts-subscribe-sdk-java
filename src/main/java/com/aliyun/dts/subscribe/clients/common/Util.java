@@ -135,7 +135,7 @@ public class Util {
         return builder.toString();
     }
 
-    // offset@timestamp or timestamp
+    // timestamp@offset or timestamp
     public static Checkpoint parseCheckpoint(String checkpoint) {
         require(null != checkpoint, "checkpoint should not be null");
         String[] offsetAndTS = checkpoint.split("@");
